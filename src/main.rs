@@ -107,11 +107,11 @@ impl App {
         Self {
             paths,
             query: String::new(),
-            input: Some((Input::Search, String::new())),
+            input: None,
             results: Vec::new(),
             pane: Pane::Search,
             list: ListState::default(),
-            status: "Enter a package name or description.".into(),
+            status: "Press / to search or C to open downloaded recipes.".into(),
             confirm: None,
             job: None,
             missing: Vec::new(),

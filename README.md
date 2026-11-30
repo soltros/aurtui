@@ -17,7 +17,7 @@ privilege escalation and confirmation in the terminal.
 
 ## Search and install
 
-Type a package name or description and press Enter. Use the arrow keys to
+Press **/**, type a package name or description, and press Enter. Use the arrow keys to
 highlight a result, then press **D** to clone it. Checkouts live in
 `~/.local/share/aurtui/packages/` (or `$XDG_DATA_HOME/aurtui/packages/`).
 Each checkout is named for its AUR package base, so split packages share
@@ -29,9 +29,9 @@ Press **/** to search again or **Q** to quit.
 
 ## Resume from the download cache
 
-Press **C** from the results view to list downloaded packages that are still
-missing from pacman's local database. If the search field has focus, press
-**Esc** first. Highlight a package and press **B** to confirm a build from its
+Press **C** when aurtui opens or from any results pane to list downloaded
+packages that are still missing from pacman's local database. If you are
+typing in a field, press **Esc** to leave it first. Highlight a package and press **B** to confirm a build from its
 existing checkout. After the build, the list refreshes so you can continue
 with the remaining downloads.
 
