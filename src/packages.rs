@@ -1,0 +1,396 @@
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+use tempfile::NamedTempFile;
+
+const AUR: &str = "https://aur.archlinux.org";
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Package {
+    pub name: String,
+    pub base: String,
+    #[serde(skip)]
+    pub version: String,
+    #[serde(skip)]
+    pub description: String,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub struct Selection {
+    pub packages: BTreeMap<String, Package>,
+}
+
+#[derive(Clone)]
+pub struct Paths {
+    pub selection: PathBuf,
+    pub clones: PathBuf,
+    pub backup: PathBuf,
+}
+
+impl Paths {
+    pub fn new() -> Result<Self> {
+        let home = PathBuf::from(std::env::var_os("HOME").context("HOME is unset")?);
+        let data = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| home.join(".local/share"));
+        Ok(Self {
+            selection: home.join(".config/aurtui/package_selection.json"),
+            clones: data.join("aurtui/packages"),
+            backup: home.join("aur_pkgbuilds"),
+        })
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.starts_with(['-', '.'])
+        && !name.is_empty()
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"@._+-".contains(&c))
+}
+
+impl Package {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            valid_name(&self.name) && valid_name(&self.base),
+            "Invalid package name or base"
+        );
+        Ok(())
+    }
+}
+
+impl Selection {
+    pub fn read(path: &Path) -> Result<Self> {
+        let selection: Self = serde_json::from_slice(
+            &fs::read(path).with_context(|| format!("Reading {}", path.display()))?,
+        )
+        .with_context(|| format!("Parsing {}", path.display()))?;
+        for (name, package) in &selection.packages {
+            package.validate()?;
+            ensure!(
+                name == &package.name,
+                "Selection key {name} differs from package name"
+            );
+        }
+        Ok(selection)
+    }
+
+    pub fn write(&self, path: &Path, replace: bool) -> Result<()> {
+        let mut json = serde_json::to_vec_pretty(self)?;
+        json.push(b'\n');
+        write_file(path, &json, replace)
+    }
+}
+
+fn write_file(path: &Path, contents: &[u8], replace: bool) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut temp = NamedTempFile::new_in(parent)?;
+    temp.write_all(contents)?;
+    temp.as_file().sync_all()?;
+    let published = if replace {
+        temp.persist(path)
+    } else {
+        temp.persist_noclobber(path)
+    };
+    published.with_context(|| format!("Writing {}", path.display()))?;
+    Ok(())
+}
+
+fn checked(output: Output, operation: &str) -> Result<Output> {
+    ensure!(
+        output.status.success(),
+        "{operation}: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(output)
+}
+
+pub fn search(query: &str) -> Result<Vec<Package>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Hit {
+        name: String,
+        package_base: String,
+        version: String,
+        description: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Response {
+        #[serde(default)]
+        results: Vec<Hit>,
+        error: Option<String>,
+    }
+
+    let output = checked(
+        Command::new("curl")
+            .args([
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--max-time",
+                "20",
+                "--globoff",
+                "--variable",
+            ])
+            .arg(format!("query={query}"))
+            .arg("--expand-url")
+            .arg(format!(
+                "{AUR}/rpc/v5/search/{{{{query:url}}}}?by=name-desc"
+            ))
+            .output()
+            .context("Starting curl")?,
+        "AUR search",
+    )?;
+    let response: Response =
+        serde_json::from_slice(&output.stdout).context("Decoding AUR response")?;
+    if let Some(error) = response.error {
+        bail!("AUR search: {error}");
+    }
+    let mut packages = response
+        .results
+        .into_iter()
+        .map(|hit| Package {
+            name: hit.name,
+            base: hit.package_base,
+            version: hit.version,
+            description: hit.description.unwrap_or_default(),
+        })
+        .collect::<Vec<_>>();
+    for package in &packages {
+        package.validate()?;
+    }
+    packages.sort_by(|a, b| (a.name != query, &a.name).cmp(&(b.name != query, &b.name)));
+    Ok(packages)
+}
+
+pub fn clone_package(paths: &Paths, package: &Package) -> Result<PathBuf> {
+    package.validate()?;
+    let target = paths.clones.join(&package.base);
+    let url = format!("{AUR}/{}.git", package.base);
+    fs::create_dir_all(&paths.clones)?;
+    if !target.exists() {
+        let temp = tempfile::tempdir_in(&paths.clones)?;
+        let checkout = temp.path().join("checkout");
+        checked(
+            Command::new("git")
+                .args(["clone", "--", &url])
+                .arg(&checkout)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .stdin(Stdio::null())
+                .output()
+                .context("Starting git clone")?,
+            &format!("Cloning {}", package.base),
+        )?;
+        if let Err(error) = fs::rename(checkout, &target) {
+            if !target.is_dir() {
+                return Err(error).with_context(|| format!("Publishing {}", target.display()));
+            }
+        }
+    }
+
+    ensure!(
+        target.symlink_metadata()?.is_dir() && target.join(".git").exists(),
+        "{} is not a Git checkout directory",
+        target.display()
+    );
+    let origin = checked(
+        Command::new("git")
+            .args(["config", "--local", "--get", "remote.origin.url"])
+            .current_dir(&target)
+            .output()?,
+        "Reading checkout origin",
+    )?;
+    ensure!(
+        String::from_utf8_lossy(&origin.stdout).trim() == url,
+        "Unexpected origin in {}",
+        target.display()
+    );
+    ensure!(
+        target.join("PKGBUILD").is_file(),
+        "{} has no PKGBUILD",
+        target.display()
+    );
+    Ok(target)
+}
+
+fn installed() -> Result<HashSet<String>> {
+    let output = checked(
+        Command::new("pacman")
+            .arg("-Qq")
+            .output()
+            .context("Starting pacman")?,
+        "Querying installed packages",
+    )?;
+    Ok(String::from_utf8(output.stdout)?
+        .lines()
+        .map(str::to_owned)
+        .collect())
+}
+
+pub fn is_installed(package: &Package) -> Result<bool> {
+    Ok(installed()?.contains(&package.name))
+}
+
+pub struct Import {
+    pub missing: Vec<Package>,
+    pub errors: Vec<String>,
+    pub count: usize,
+}
+
+pub fn import(paths: &Paths, source: &Path) -> Result<Import> {
+    let incoming = Selection::read(source)?;
+    merge(paths, incoming.packages.values().cloned())?;
+
+    let mut errors = Vec::new();
+    let mut ready = Vec::new();
+    for package in incoming.packages.into_values() {
+        match clone_package(paths, &package) {
+            Ok(_) => ready.push(package),
+            Err(error) => errors.push(format!("{}: {error:#}", package.name)),
+        }
+    }
+    let count = ready.len();
+    match installed() {
+        Ok(installed) => ready.retain(|package| !installed.contains(&package.name)),
+        Err(error) => {
+            ready.clear();
+            errors.push(format!("{error:#}"));
+        }
+    }
+    Ok(Import {
+        missing: ready,
+        errors,
+        count,
+    })
+}
+
+pub fn load(paths: &Paths) -> Result<Selection> {
+    if paths.selection.try_exists()? {
+        Selection::read(&paths.selection)
+    } else {
+        Ok(Selection::default())
+    }
+}
+
+pub fn install(paths: &Paths, package: &Package) -> Result<()> {
+    let checkout = clone_package(paths, package)?;
+    let status = Command::new("makepkg")
+        .args(["-sri", "--needed"])
+        .current_dir(checkout)
+        .status()
+        .context("Starting makepkg")?;
+    ensure!(status.success(), "makepkg exited with {status}");
+    let installed = installed()?;
+    let siblings = repo_packages(paths, package, &installed);
+    // Record the selected package even if listing split-package artifacts fails.
+    merge(
+        paths,
+        siblings
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .cloned()
+            .chain(installed.contains(&package.name).then(|| package.clone())),
+    )?;
+    ensure!(
+        installed.contains(&package.name),
+        "{} is missing after makepkg",
+        package.name
+    );
+    siblings?;
+    Ok(())
+}
+
+fn merge(paths: &Paths, packages: impl IntoIterator<Item = Package>) -> Result<()> {
+    let directory = paths
+        .selection
+        .parent()
+        .context("Missing config directory")?;
+    fs::create_dir_all(directory)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(directory.join(".selection.lock"))?;
+    lock.lock()?;
+    let mut selection = load(paths)?;
+    selection.packages.extend(
+        packages
+            .into_iter()
+            .map(|package| (package.name.clone(), package)),
+    );
+    selection.write(&paths.selection, true)
+}
+
+fn repo_packages(
+    paths: &Paths,
+    package: &Package,
+    installed: &HashSet<String>,
+) -> Result<Vec<Package>> {
+    let output = checked(
+        Command::new("makepkg")
+            .arg("--packagelist")
+            .current_dir(paths.clones.join(&package.base))
+            .output()?,
+        "Listing built packages",
+    )?;
+    let mut siblings = Vec::new();
+    for line in String::from_utf8(output.stdout)?.lines() {
+        let Some(filename) = Path::new(line).file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        // Package filenames end in pkgver-pkgrel-arch.pkg.tar[.compression].
+        if let Some(name) = filename.rsplitn(4, '-').nth(3) {
+            if valid_name(name) && installed.contains(name) && name != package.name {
+                siblings.push(Package {
+                    name: name.into(),
+                    ..package.clone()
+                });
+            }
+        }
+    }
+    Ok(siblings)
+}
+
+pub fn export_recipe(paths: &Paths, source: &Path, base: &str, replace: bool) -> Result<PathBuf> {
+    ensure!(valid_name(base), "Invalid recipe directory name: {base}");
+    let root = checked(
+        Command::new("git")
+            .args(["rev-parse", "--show-toplevel"])
+            .current_dir(&paths.backup)
+            .output()
+            .context("Opening aur_pkgbuilds checkout")?,
+        "Locating aur_pkgbuilds checkout",
+    )?;
+    ensure!(
+        Path::new(String::from_utf8(&root.stdout)?.trim()) == paths.backup.canonicalize()?,
+        "{} is not the checkout root",
+        paths.backup.display()
+    );
+    let directory = paths.backup.join(base);
+    if let Ok(metadata) = directory.symlink_metadata() {
+        ensure!(
+            metadata.is_dir(),
+            "{} must be a directory",
+            directory.display()
+        );
+    }
+    let destination = directory.join("PKGBUILD");
+    write_file(
+        &destination,
+        &fs::read(source).with_context(|| format!("Reading {}", source.display()))?,
+        replace,
+    )?;
+    Ok(destination)
+}
