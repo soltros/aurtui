@@ -374,7 +374,7 @@ pub fn export_recipe(paths: &Paths, source: &Path, base: &str, replace: bool) ->
         "Locating aur_pkgbuilds checkout",
     )?;
     ensure!(
-        Path::new(String::from_utf8(&root.stdout)?.trim()) == paths.backup.canonicalize()?,
+        Path::new(String::from_utf8(root.stdout)?.trim()) == paths.backup.canonicalize()?,
         "{} is not the checkout root",
         paths.backup.display()
     );
