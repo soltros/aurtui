@@ -120,48 +120,58 @@ pub fn checked(output: Output, operation: &str) -> Result<Output> {
     Ok(output)
 }
 
-pub fn search(query: &str) -> Result<Vec<Package>> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "PascalCase")]
-    struct Hit {
-        name: String,
-        package_base: String,
-        version: String,
-        description: Option<String>,
-    }
-    #[derive(Deserialize)]
-    struct Response {
-        #[serde(default)]
-        results: Vec<Hit>,
-        error: Option<String>,
-    }
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Hit {
+    name: String,
+    package_base: String,
+    version: String,
+    description: Option<String>,
+}
+#[derive(Deserialize)]
+struct Response {
+    #[serde(default)]
+    results: Vec<Hit>,
+    error: Option<String>,
+}
 
+pub fn find_exact(name: &str) -> Result<Option<Package>> {
+    ensure!(valid_name(name), "Invalid AUR package name: {name}");
+    let mut curl = Command::new("curl");
+    curl.args(["--get", "--data-urlencode"])
+        .arg(format!("arg[]={name}"))
+        .arg(format!("{AUR}/rpc/v5/info"));
+    Ok(aur_request(curl, "AUR dependency lookup")?
+        .into_iter()
+        .find(|package| package.name == name))
+}
+
+pub fn search(query: &str) -> Result<Vec<Package>> {
+    let mut curl = Command::new("curl");
+    curl.args(["--globoff", "--variable"])
+        .arg(format!("query={query}"))
+        .arg("--expand-url")
+        .arg(format!(
+            "{AUR}/rpc/v5/search/{{{{query:url}}}}?by=name-desc"
+        ));
+    let mut packages = aur_request(curl, "AUR search")?;
+    packages.sort_by(|a, b| (a.name != query, &a.name).cmp(&(b.name != query, &b.name)));
+    Ok(packages)
+}
+
+fn aur_request(mut curl: Command, operation: &str) -> Result<Vec<Package>> {
     let output = checked(
-        Command::new("curl")
-            .args([
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--max-time",
-                "20",
-                "--globoff",
-                "--variable",
-            ])
-            .arg(format!("query={query}"))
-            .arg("--expand-url")
-            .arg(format!(
-                "{AUR}/rpc/v5/search/{{{{query:url}}}}?by=name-desc"
-            ))
+        curl.args(["--fail", "--silent", "--show-error", "--max-time", "20"])
             .output()
             .context("Starting curl")?,
-        "AUR search",
+        operation,
     )?;
     let response: Response =
         serde_json::from_slice(&output.stdout).context("Decoding AUR response")?;
     if let Some(error) = response.error {
-        bail!("AUR search: {error}");
+        bail!("{operation}: {error}");
     }
-    let mut packages = response
+    let packages = response
         .results
         .into_iter()
         .map(|hit| Package {
@@ -174,7 +184,6 @@ pub fn search(query: &str) -> Result<Vec<Package>> {
     for package in &packages {
         package.validate()?;
     }
-    packages.sort_by(|a, b| (a.name != query, &a.name).cmp(&(b.name != query, &b.name)));
     Ok(packages)
 }
 
@@ -186,16 +195,7 @@ pub fn clone_package(paths: &Paths, package: &Package) -> Result<PathBuf> {
     if !target.exists() {
         let temp = tempfile::tempdir_in(&paths.clones)?;
         let checkout = temp.path().join("checkout");
-        checked(
-            Command::new("git")
-                .args(["clone", "--", &url])
-                .arg(&checkout)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .stdin(Stdio::null())
-                .output()
-                .context("Starting git clone")?,
-            &format!("Cloning {}", package.base),
-        )?;
+        clone_aur(&package.base, &checkout)?;
         if let Err(error) = fs::rename(checkout, &target)
             && !target.is_dir()
         {
@@ -205,6 +205,21 @@ pub fn clone_package(paths: &Paths, package: &Package) -> Result<PathBuf> {
 
     validate_checkout(&target, &url)?;
     Ok(target)
+}
+
+pub fn clone_aur(base: &str, checkout: &Path) -> Result<()> {
+    ensure!(valid_name(base), "Invalid AUR package base: {base}");
+    checked(
+        Command::new("git")
+            .args(["clone", "--", &aur_url(base)])
+            .arg(checkout)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .output()
+            .context("Starting git clone")?,
+        &format!("Cloning {base}"),
+    )?;
+    Ok(())
 }
 
 fn validate_checkout(target: &Path, url: &str) -> Result<()> {
@@ -364,12 +379,14 @@ pub fn install(paths: &Paths, package: &Package, cached_only: bool) -> Result<()
         clone_package(paths, package)?
     };
     let commit = crate::updates::clean_origin_commit(&checkout)?;
-    let before = crate::updates::snapshot()?;
+    let installed_before = crate::updates::snapshot()?;
     ensure!(
-        !cached_only || !before.contains_key(&package.name),
+        !cached_only || !installed_before.contains_key(&package.name),
         "{} is already installed",
         package.name
     );
+    crate::dependencies::resolve(paths, &checkout, package)?;
+    let before = crate::updates::snapshot()?;
     let status = Command::new("makepkg")
         .args(["-sri", "--needed"])
         .current_dir(checkout)
@@ -454,6 +471,56 @@ fn repo_packages(
         }
     }
     Ok(siblings)
+}
+
+pub fn build_artifact(
+    checkout: &Path,
+    destination: &Path,
+    name: &str,
+) -> Result<(PathBuf, String)> {
+    fs::create_dir(destination)?;
+    let status = Command::new("makepkg")
+        .arg("-s")
+        .env("PKGDEST", destination)
+        .current_dir(checkout)
+        .status()
+        .context("Starting makepkg")?;
+    ensure!(status.success(), "makepkg exited with {status}");
+
+    let mut matches = Vec::new();
+    for entry in fs::read_dir(destination)? {
+        let path = entry?.path();
+        let Some(filename) = path.file_name().and_then(|filename| filename.to_str()) else {
+            continue;
+        };
+        if filename.ends_with(".sig") || !filename.contains(".pkg.tar") {
+            continue;
+        }
+        let output = checked(
+            Command::new("pacman")
+                .args(["-Qp", "--"])
+                .arg(&path)
+                .output()?,
+            "Reading built package metadata",
+        )?;
+        let info = std::str::from_utf8(&output.stdout)?.trim();
+        if let Some((_, version)) = info.split_once(' ').filter(|(package, _)| *package == name) {
+            matches.push((path, version.to_owned()));
+        }
+    }
+    ensure!(
+        matches.len() == 1,
+        "Expected one built package named {name}"
+    );
+    Ok(matches.pop().expect("one matching artifact"))
+}
+
+pub fn compare_versions(left: &str, right: &str) -> Result<i32> {
+    let output = checked(
+        Command::new("vercmp").args([left, right]).output()?,
+        "Comparing package versions",
+    )?;
+    Ok(std::str::from_utf8(&output.stdout)?.trim().parse()?)
 }
 
 pub fn export_recipe(paths: &Paths, source: &Path, base: &str, replace: bool) -> Result<PathBuf> {

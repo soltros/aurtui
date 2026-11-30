@@ -1,3 +1,4 @@
+mod dependencies;
 mod packages;
 mod updates;
 

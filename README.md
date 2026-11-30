@@ -23,8 +23,12 @@ highlight a result, then press **D** to clone it. Checkouts live in
 Each checkout is named for its AUR package base, so split packages share
 one directory. Existing checkouts are reused with local edits intact.
 
-Press **B** to build the highlighted package after confirmation. aurtui runs
-`makepkg -sri --needed` in the checkout. Install AUR-only dependencies separately.
+Press **B** to build the highlighted package after confirmation. aurtui lets
+pacman handle dependencies from your configured repositories. If a missing
+dependency has an exact, version-compatible AUR package, aurtui asks before
+building and installing it, and resolves its dependencies first. For a virtual
+dependency with no exact match, install a provider and retry. The requested
+package is built with `makepkg -sri --needed`.
 Press **/** to search again or **Q** to quit.
 
 ## Resume from the download cache

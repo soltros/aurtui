@@ -1,4 +1,6 @@
-use crate::packages::{Package, Paths, aur_url, checked, write_file};
+use crate::packages::{
+    Package, Paths, aur_url, build_artifact, checked, clone_aur, compare_versions, write_file,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -273,18 +275,7 @@ pub fn install(paths: &Paths, update: &Update) -> Result<()> {
 
     let temp = tempfile::tempdir()?;
     let checkout = temp.path().join("checkout");
-    let artifacts = temp.path().join("packages");
-    fs::create_dir(&artifacts)?;
-    let url = aur_url(&receipt.package.base);
-    checked(
-        Command::new("git")
-            .args(["clone", "--", &url])
-            .arg(&checkout)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(Stdio::null())
-            .output()?,
-        "Cloning update",
-    )?;
+    clone_aur(&receipt.package.base, &checkout)?;
     ensure!(
         git(&checkout, &["rev-parse", "HEAD"])? == update.commit,
         "The AUR repository changed; check for updates again"
@@ -300,46 +291,10 @@ pub fn install(paths: &Paths, update: &Update) -> Result<()> {
     )
     .context("Upstream history diverged from the installed commit")?;
 
-    let status = Command::new("makepkg")
-        .arg("-s")
-        .env("PKGDEST", &artifacts)
-        .current_dir(&checkout)
-        .status()
-        .context("Building update")?;
-    ensure!(status.success(), "makepkg exited with {status}");
-
-    let mut matching = Vec::new();
-    for entry in fs::read_dir(&artifacts)? {
-        let path = entry?.path();
-        let Some(filename) = path.file_name().and_then(|filename| filename.to_str()) else {
-            continue;
-        };
-        if filename.ends_with(".sig") || !filename.contains(".pkg.tar") {
-            continue;
-        }
-        let output = checked(
-            Command::new("pacman")
-                .args(["-Qp", "--"])
-                .arg(&path)
-                .output()?,
-            "Reading built package metadata",
-        )?;
-        let info = std::str::from_utf8(&output.stdout)?.trim();
-        if let Some((_, version)) = info.split_once(' ').filter(|(package, _)| *package == name) {
-            matching.push((path, version.to_owned()));
-        }
-    }
-    let [(artifact, version)] = matching.as_slice() else {
-        anyhow::bail!("Expected one built package named {name}");
-    };
-    let output = checked(
-        Command::new("vercmp")
-            .args([version, &receipt.installed.version])
-            .output()?,
-        "Comparing package versions",
-    )?;
+    crate::dependencies::resolve(paths, &checkout, &receipt.package)?;
+    let (artifact, version) = build_artifact(&checkout, &temp.path().join("packages"), name)?;
     ensure!(
-        std::str::from_utf8(&output.stdout)?.trim().parse::<i32>()? >= 0,
+        compare_versions(&version, &receipt.installed.version)? >= 0,
         "Refusing to downgrade {name} from {} to {version}",
         receipt.installed.version
     );
@@ -351,7 +306,7 @@ pub fn install(paths: &Paths, update: &Update) -> Result<()> {
     // Install the selected artifact only, even if makepkg built a split package.
     let status = Command::new("sudo")
         .args(["pacman", "-U", "--"])
-        .arg(artifact)
+        .arg(&artifact)
         .status()
         .context("Starting pacman upgrade")?;
     ensure!(status.success(), "pacman exited with {status}");
@@ -359,7 +314,7 @@ pub fn install(paths: &Paths, update: &Update) -> Result<()> {
     ensure!(
         after
             .get(name)
-            .is_some_and(|new| new.version == *version && Some(new) != before.get(name)),
+            .is_some_and(|new| new.version == version && Some(new) != before.get(name)),
         "pacman did not install a new build of {name}"
     );
     record_install(
