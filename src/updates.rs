@@ -179,15 +179,28 @@ pub fn record_install(
         }
     }
     if changed {
-        let mut json = serde_json::to_vec_pretty(&receipts)?;
-        json.push(b'\n');
-        write_file(
-            &paths.selection.with_file_name("installed_aur.json"),
-            &json,
-            true,
-        )?;
+        write_receipts(paths, &receipts)?;
     }
     Ok(())
+}
+
+// Called with the install lock held.
+pub fn forget_install(paths: &Paths, name: &str) -> Result<()> {
+    let mut receipts = read(paths)?;
+    if receipts.remove(name).is_some() {
+        write_receipts(paths, &receipts)?;
+    }
+    Ok(())
+}
+
+fn write_receipts(paths: &Paths, receipts: &Receipts) -> Result<()> {
+    let mut json = serde_json::to_vec_pretty(receipts)?;
+    json.push(b'\n');
+    write_file(
+        &paths.selection.with_file_name("installed_aur.json"),
+        &json,
+        true,
+    )
 }
 
 pub fn check(paths: &Paths) -> Result<(Vec<Update>, Vec<String>)> {

@@ -248,13 +248,27 @@ fn validate_checkout(target: &Path, url: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn cached_pending(paths: &Paths) -> Result<Vec<Package>> {
+fn cached_checkout(paths: &Paths, package: &Package) -> Result<PathBuf> {
+    package.validate()?;
+    let checkout = paths.clones.join(&package.base);
+    validate_checkout(&checkout, &aur_url(&package.base))
+        .with_context(|| format!("Cached checkout for {} is unavailable", package.base))?;
+    Ok(checkout)
+}
+
+pub fn remove_cached(paths: &Paths, package: &Package) -> Result<()> {
+    let _lock = crate::updates::lock(paths)?;
+    let checkout = cached_checkout(paths, package)?;
+    fs::remove_dir_all(&checkout)
+        .with_context(|| format!("Removing cached checkout {}", checkout.display()))
+}
+
+pub fn cached_packages(paths: &Paths) -> Result<Vec<Package>> {
     let entries = match fs::read_dir(&paths.clones) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error).context("Reading download cache"),
     };
-    let installed = installed()?;
     let mut packages = Vec::new();
     for entry in entries {
         let entry = entry?;
@@ -273,17 +287,13 @@ pub fn cached_pending(paths: &Paths) -> Result<Vec<Package>> {
                 return Err(error).with_context(|| format!("Reading .SRCINFO for {base}"));
             }
         };
-        packages.extend(pending_recipe_packages(base, &metadata, &installed));
+        packages.extend(recipe_packages(base, &metadata));
     }
     packages.sort_by(|a, b| (&a.name, &a.base).cmp(&(&b.name, &b.base)));
     Ok(packages)
 }
 
-fn pending_recipe_packages(
-    base: &str,
-    metadata: &str,
-    installed: &HashSet<String>,
-) -> Vec<Package> {
+fn recipe_packages(base: &str, metadata: &str) -> Vec<Package> {
     let mut names: Vec<_> = metadata
         .lines()
         .filter_map(|line| line.split_once('='))
@@ -298,7 +308,6 @@ fn pending_recipe_packages(
     names.dedup();
     names
         .into_iter()
-        .filter(|name| !installed.contains(*name))
         .map(|name| Package {
             name: name.into(),
             base: base.into(),
@@ -308,7 +317,7 @@ fn pending_recipe_packages(
         .collect()
 }
 
-fn installed() -> Result<HashSet<String>> {
+pub fn installed() -> Result<HashSet<String>> {
     let output = checked(
         Command::new("pacman")
             .arg("-Qq")
@@ -370,11 +379,7 @@ pub fn load(paths: &Paths) -> Result<Selection> {
 pub fn install(paths: &Paths, package: &Package, cached_only: bool) -> Result<()> {
     let _lock = crate::updates::lock(paths)?;
     let checkout = if cached_only {
-        package.validate()?;
-        let checkout = paths.clones.join(&package.base);
-        validate_checkout(&checkout, &aur_url(&package.base))
-            .with_context(|| format!("Cached checkout for {} is unavailable", package.base))?;
-        checkout
+        cached_checkout(paths, package)?
     } else {
         clone_package(paths, package)?
     };
@@ -420,7 +425,47 @@ pub fn install(paths: &Paths, package: &Package, cached_only: bool) -> Result<()
     Ok(())
 }
 
+pub fn uninstall(paths: &Paths, package: &Package) -> Result<()> {
+    package.validate()?;
+    let _lock = crate::updates::lock(paths)?;
+    load(paths)?;
+    ensure!(
+        is_installed(package)?,
+        "{} is already uninstalled",
+        package.name
+    );
+    let status = Command::new("sudo")
+        .args(["pacman", "-R", "--", &package.name])
+        .status()
+        .context("Starting pacman removal")?;
+    ensure!(status.success(), "pacman exited with {status}");
+    ensure!(
+        !is_installed(package)?,
+        "{} is still installed",
+        package.name
+    );
+
+    edit_selection(paths, |selection| {
+        selection.packages.remove(&package.name).is_some()
+    })
+    .context("Package was uninstalled, but the saved list could not be updated")?;
+    crate::updates::forget_install(paths, &package.name)
+        .context("Package was uninstalled, but its update record could not be cleared")?;
+    Ok(())
+}
+
 fn merge(paths: &Paths, packages: impl IntoIterator<Item = Package>) -> Result<()> {
+    edit_selection(paths, |selection| {
+        selection.packages.extend(
+            packages
+                .into_iter()
+                .map(|package| (package.name.clone(), package)),
+        );
+        true
+    })
+}
+
+fn edit_selection(paths: &Paths, edit: impl FnOnce(&mut Selection) -> bool) -> Result<()> {
     let directory = paths
         .selection
         .parent()
@@ -433,12 +478,10 @@ fn merge(paths: &Paths, packages: impl IntoIterator<Item = Package>) -> Result<(
         .open(directory.join(".selection.lock"))?;
     lock.lock()?;
     let mut selection = load(paths)?;
-    selection.packages.extend(
-        packages
-            .into_iter()
-            .map(|package| (package.name.clone(), package)),
-    );
-    selection.write(&paths.selection, true)
+    if edit(&mut selection) {
+        selection.write(&paths.selection, true)?;
+    }
+    Ok(())
 }
 
 fn repo_packages(
@@ -560,15 +603,57 @@ mod cache_tests {
     use super::*;
 
     #[test]
-    fn cache_lists_uninstalled_split_packages_by_name() {
+    fn cache_lists_each_split_package_by_name() {
         let metadata = "pkgbase = example\n\tpkgver = 1.0\n\npkgname = example-cli\n\n\
                         pkgname = example-gui\n\npkgname = example-gui\n";
-        let installed = HashSet::from(["example-cli".to_owned()]);
-        let pending = pending_recipe_packages("example", metadata, &installed);
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].name, "example-gui");
-        assert_eq!(pending[0].base, "example");
-        assert!(pending_recipe_packages("example-cli", "", &installed).is_empty());
+        let packages = recipe_packages("example", metadata);
+        assert_eq!(
+            packages.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["example-cli", "example-gui"]
+        );
+        assert!(packages.iter().all(|package| package.base == "example"));
+        assert_eq!(recipe_packages("example-cli", "")[0].name, "example-cli");
+    }
+
+    #[test]
+    fn removal_uses_the_package_base_and_checks_the_origin() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths {
+            selection: dir.path().join("package_selection.json"),
+            clones: dir.path().join("cache"),
+            backup: dir.path().join("recipes"),
+        };
+        let checkout = paths.clones.join("example");
+        fs::create_dir_all(&checkout)?;
+        fs::write(checkout.join("PKGBUILD"), "# cached recipe")?;
+        fs::write(&paths.selection, r#"{"packages":{}}"#)?;
+        checked(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&checkout)
+                .output()?,
+            "Initializing fixture checkout",
+        )?;
+        let set_origin = |url: &str| -> Result<()> {
+            checked(
+                Command::new("git")
+                    .args(["config", "--local", "remote.origin.url", url])
+                    .current_dir(&checkout)
+                    .output()?,
+                "Setting fixture origin",
+            )?;
+            Ok(())
+        };
+        let pending = recipe_packages("example", "pkgname = example-cli");
+        set_origin("https://example.invalid/recipe.git")?;
+        assert!(remove_cached(&paths, &pending[0]).is_err());
+        assert!(checkout.join("PKGBUILD").is_file());
+
+        set_origin(&aur_url("example"))?;
+        remove_cached(&paths, &pending[0])?;
+        assert!(!checkout.exists());
+        assert_eq!(fs::read_to_string(&paths.selection)?, r#"{"packages":{}}"#);
+        Ok(())
     }
 
     #[test]
@@ -579,7 +664,7 @@ mod cache_tests {
             clones: dir.path().join("cache"),
             backup: dir.path().join("recipes"),
         };
-        let pending = pending_recipe_packages("example", "", &HashSet::new());
+        let pending = recipe_packages("example", "");
         let error = install(&paths, &pending[0], true).unwrap_err();
         assert!(
             error

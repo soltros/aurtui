@@ -33,11 +33,15 @@ Press **/** to search again or **Q** to quit.
 
 ## Resume from the download cache
 
-Press **C** when aurtui opens or from any results pane to list downloaded
-packages that are still missing from pacman's local database. If you are
-typing in a field, press **Esc** to leave it first. Highlight a package and press **B** to confirm a build from its
-existing checkout. After the build, the list refreshes so you can continue
-with the remaining downloads.
+Press **C** to show downloaded recipes. The cache and saved lists mark
+packages present in pacman's local database with **✓ INSTALLED**. Press
+**B** on an uninstalled cache entry to build it from its existing checkout.
+
+Press **R** on an installed entry to confirm uninstalling it with pacman.
+After successful removal, aurtui also removes it from the saved selection.
+Its downloaded recipe stays available for reinstalling or deleting.
+Press **R** on an uninstalled cache entry to delete the checkout after
+confirmation. Split packages share that checkout.
 
 ## Update packages installed by aurtui
 

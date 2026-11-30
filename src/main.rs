@@ -12,7 +12,7 @@ use ratatui::{
     widgets::{Block, List, ListState, Paragraph, Wrap},
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver},
     thread,
@@ -68,12 +68,14 @@ enum Confirm {
     Update(updates::Update),
     Restore,
     Replace(Backup),
+    RemoveCached(Package),
+    Uninstall(Package),
 }
 
 enum Finished {
     Search(Vec<Package>),
     Clone(PathBuf),
-    Cached(Vec<Package>),
+    Cached(Vec<Package>, HashSet<String>),
     Import(packages::Import),
     Updates(Vec<updates::Update>, Vec<String>),
 }
@@ -95,6 +97,7 @@ struct App {
     query: String,
     input: Option<(Input, String)>,
     results: Vec<Package>,
+    installed: HashSet<String>,
     pane: Pane,
     list: ListState,
     status: String,
@@ -110,6 +113,7 @@ impl App {
             query: String::new(),
             input: None,
             results: Vec::new(),
+            installed: HashSet::new(),
             pane: Pane::Search,
             list: ListState::default(),
             status: "Press / to search or C to open downloaded recipes.".into(),
@@ -155,13 +159,14 @@ impl App {
             Ok(Finished::Clone(path)) => {
                 self.status = format!("Checkout ready at {}", path.display())
             }
-            Ok(Finished::Cached(packages)) => {
+            Ok(Finished::Cached(packages, installed)) => {
                 self.status = if packages.is_empty() {
-                    "No downloaded recipes pending installation.".into()
+                    "No downloaded recipes.".into()
                 } else {
-                    format!("{} cached package(s) pending installation.", packages.len())
+                    format!("{} cached package(s).", packages.len())
                 };
-                self.set_results(packages, Pane::Cache);
+                self.installed = installed;
+                self.set_cache_results(packages);
             }
             Ok(Finished::Import(report)) => {
                 self.status = format!(
@@ -177,8 +182,8 @@ impl App {
                 if !self.missing.is_empty() {
                     self.confirm = Some(Confirm::Restore);
                 }
-                if let Ok(selection) = packages::load(&self.paths) {
-                    self.set_results(selection.packages.into_values().collect(), Pane::Saved);
+                if let Err(error) = self.show_saved() {
+                    self.status.push_str(&format!(" {error:#}"));
                 }
             }
             Ok(Finished::Updates(updates, errors)) => {
@@ -223,7 +228,11 @@ impl App {
             search,
         );
         let rows = self.results.iter().map(|package| {
-            if package.version.is_empty() {
+            if matches!(self.pane, Pane::Saved | Pane::Cache)
+                && self.installed.contains(&package.name)
+            {
+                format!("✓ INSTALLED   {}", package.name)
+            } else if package.version.is_empty() {
                 package.name.clone()
             } else {
                 format!("{}   {}", package.name, package.version)
@@ -277,6 +286,14 @@ impl App {
                 "Replace {}? [y/N]",
                 backup.destination(&self.paths).display()
             ),
+            Some(Confirm::Uninstall(package)) => format!(
+                "Uninstall {} and remove it from the saved list? [y/N]",
+                package.name
+            ),
+            Some(Confirm::RemoveCached(package)) => format!(
+                "Delete the cached checkout for {} and its local files? [y/N]",
+                package.base
+            ),
             None => description,
         };
         frame.render_widget(
@@ -304,7 +321,9 @@ impl App {
         } else if matches!(self.pane, Pane::Updates(_)) {
             "↑↓ Select   B Apply Update   U Check Again   C Cache   S Saved   / Search   Q Quit"
         } else if matches!(self.pane, Pane::Cache) {
-            "↑↓ Select   B Build Cached   C Refresh   S Saved   U Updates   / Search   Q Quit"
+            "↑↓ Select   B Build Cached   R Remove   C Refresh   S Saved   / Search   Q Quit"
+        } else if matches!(self.pane, Pane::Saved) {
+            "↑↓ Select   B Build   R Uninstall   C Cache   E Export JSON   / Search   Q Quit"
         } else {
             "/ Search   ↑↓ Select   D Clone   B Build   C Cache   S Saved   U Updates\nI Import   E Export JSON   P Export PKGBUILD   L Local PKGBUILD   Q Quit"
         };
@@ -384,12 +403,14 @@ impl App {
         match key.to_ascii_lowercase() {
             '/' => self.input = Some((Input::Search, self.query.clone())),
             's' => {
-                let selection = packages::load(&self.paths)?;
-                self.status = format!("{} saved package(s)", selection.packages.len());
-                self.set_results(selection.packages.into_values().collect(), Pane::Saved);
+                self.show_saved()?;
+                self.status = format!("{} saved package(s)", self.results.len());
             }
             'c' => self.start("Reading downloaded recipes…", |paths| {
-                Ok(Finished::Cached(packages::cached_pending(&paths)?))
+                Ok(Finished::Cached(
+                    packages::cached_packages(&paths)?,
+                    packages::installed()?,
+                ))
             }),
             'u' => self.start("Checking AUR repositories for updates…", |paths| {
                 let (updates, errors) = updates::check(&paths)?;
@@ -409,7 +430,23 @@ impl App {
                         self.confirm = Some(Confirm::Update(update.clone()));
                     }
                 } else if let Some(package) = selected {
-                    self.confirm = Some(Confirm::Build(package));
+                    if matches!(self.pane, Pane::Cache) && self.installed.contains(&package.name) {
+                        self.status = format!("{} is already installed.", package.name);
+                    } else {
+                        self.confirm = Some(Confirm::Build(package));
+                    }
+                }
+            }
+            'r' if matches!(self.pane, Pane::Cache | Pane::Saved) => {
+                if let Some(package) = selected {
+                    self.installed = packages::installed()?;
+                    if self.installed.contains(&package.name) {
+                        self.confirm = Some(Confirm::Uninstall(package));
+                    } else if matches!(self.pane, Pane::Cache) {
+                        self.confirm = Some(Confirm::RemoveCached(package));
+                    } else {
+                        self.status = format!("{} is already uninstalled.", package.name);
+                    }
                 }
             }
             'i' => self.input = Some((Input::Import, String::new())),
@@ -425,6 +462,47 @@ impl App {
             'l' => self.input = Some((Input::RecipeSource, String::new())),
             _ => {}
         }
+        Ok(())
+    }
+
+    fn show_saved(&mut self) -> Result<()> {
+        let selection = packages::load(&self.paths)?;
+        self.installed = packages::installed()?;
+        self.set_results(selection.packages.into_values().collect(), Pane::Saved);
+        Ok(())
+    }
+
+    fn set_cache_results(&mut self, pending: Vec<Package>) {
+        let previous = self.list.selected().unwrap_or_default();
+        self.set_results(pending, Pane::Cache);
+        if !self.results.is_empty() {
+            self.list.select(Some(previous.min(self.results.len() - 1)));
+        }
+    }
+
+    fn remove_cached(&mut self, package: &Package) -> Result<()> {
+        packages::remove_cached(&self.paths, package)?;
+        let mut pending = std::mem::take(&mut self.results);
+        pending.retain(|cached| cached.base != package.base);
+        self.set_cache_results(pending);
+        self.status = format!("Removed cached checkout for {}", package.base);
+        Ok(())
+    }
+
+    fn uninstall(&mut self, terminal: &mut DefaultTerminal, package: &Package) -> Result<()> {
+        ratatui::restore();
+        let result = packages::uninstall(&self.paths, package);
+        if let Err(error) = &result {
+            println!("{error:#}");
+        }
+        return_to_ui(terminal)?;
+        if matches!(self.pane, Pane::Saved) {
+            self.show_saved()?;
+        } else {
+            self.installed = packages::installed()?;
+        }
+        result?;
+        self.status = format!("Uninstalled {}", package.name);
         Ok(())
     }
 
@@ -475,24 +553,17 @@ impl App {
             println!("{result}");
             outcomes.push(result);
         }
-        println!("\nPress Enter to return to aurtui.");
-        let _ = std::io::stdin().read_line(&mut String::new());
-        *terminal = ratatui::try_init()?;
+        return_to_ui(terminal)?;
         self.status = if outcomes.is_empty() {
             "Packages already installed.".into()
         } else {
             outcomes.join(" | ")
         };
         if matches!(self.pane, Pane::Saved) {
-            let selection = packages::load(&self.paths)?;
-            self.set_results(selection.packages.into_values().collect(), Pane::Saved);
+            self.show_saved()?;
         } else if matches!(self.pane, Pane::Cache) {
-            let previous = self.list.selected().unwrap_or_default();
-            let pending = packages::cached_pending(&self.paths)?;
-            self.set_results(pending, Pane::Cache);
-            if !self.results.is_empty() {
-                self.list.select(Some(previous.min(self.results.len() - 1)));
-            }
+            self.installed = packages::installed()?;
+            self.set_cache_results(packages::cached_packages(&self.paths)?);
         }
         Ok(())
     }
@@ -533,6 +604,8 @@ impl App {
                             self.build(terminal, queue, true)
                         }
                         Confirm::Replace(backup) => self.save(backup, true),
+                        Confirm::RemoveCached(package) => self.remove_cached(&package),
+                        Confirm::Uninstall(package) => self.uninstall(terminal, &package),
                     },
                     KeyCode::Esc | KeyCode::Char('n' | 'N') => Ok(()),
                     _ => {
@@ -590,6 +663,13 @@ impl App {
             }
         }
     }
+}
+
+fn return_to_ui(terminal: &mut DefaultTerminal) -> Result<()> {
+    println!("\nPress Enter to return to aurtui.");
+    let _ = std::io::stdin().read_line(&mut String::new());
+    *terminal = ratatui::try_init()?;
+    Ok(())
 }
 
 fn expand(input: &str) -> Result<PathBuf> {
