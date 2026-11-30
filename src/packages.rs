@@ -11,6 +11,10 @@ use tempfile::NamedTempFile;
 
 const AUR: &str = "https://aur.archlinux.org";
 
+pub fn aur_url(base: &str) -> String {
+    format!("{AUR}/{base}.git")
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Package {
     pub name: String,
@@ -57,7 +61,7 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl Package {
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         ensure!(
             valid_name(&self.name) && valid_name(&self.base),
             "Invalid package name or base"
@@ -89,7 +93,7 @@ impl Selection {
     }
 }
 
-fn write_file(path: &Path, contents: &[u8], replace: bool) -> Result<()> {
+pub fn write_file(path: &Path, contents: &[u8], replace: bool) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -107,7 +111,7 @@ fn write_file(path: &Path, contents: &[u8], replace: bool) -> Result<()> {
     Ok(())
 }
 
-fn checked(output: Output, operation: &str) -> Result<Output> {
+pub fn checked(output: Output, operation: &str) -> Result<Output> {
     ensure!(
         output.status.success(),
         "{operation}: {}",
@@ -177,7 +181,7 @@ pub fn search(query: &str) -> Result<Vec<Package>> {
 pub fn clone_package(paths: &Paths, package: &Package) -> Result<PathBuf> {
     package.validate()?;
     let target = paths.clones.join(&package.base);
-    let url = format!("{AUR}/{}.git", package.base);
+    let url = aur_url(&package.base);
     fs::create_dir_all(&paths.clones)?;
     if !target.exists() {
         let temp = tempfile::tempdir_in(&paths.clones)?;
@@ -192,13 +196,18 @@ pub fn clone_package(paths: &Paths, package: &Package) -> Result<PathBuf> {
                 .context("Starting git clone")?,
             &format!("Cloning {}", package.base),
         )?;
-        if let Err(error) = fs::rename(checkout, &target) {
-            if !target.is_dir() {
-                return Err(error).with_context(|| format!("Publishing {}", target.display()));
-            }
+        if let Err(error) = fs::rename(checkout, &target)
+            && !target.is_dir()
+        {
+            return Err(error).with_context(|| format!("Publishing {}", target.display()));
         }
     }
 
+    validate_checkout(&target, &url)?;
+    Ok(target)
+}
+
+fn validate_checkout(target: &Path, url: &str) -> Result<()> {
     ensure!(
         target.symlink_metadata()?.is_dir() && target.join(".git").exists(),
         "{} is not a Git checkout directory",
@@ -207,7 +216,7 @@ pub fn clone_package(paths: &Paths, package: &Package) -> Result<PathBuf> {
     let origin = checked(
         Command::new("git")
             .args(["config", "--local", "--get", "remote.origin.url"])
-            .current_dir(&target)
+            .current_dir(target)
             .output()?,
         "Reading checkout origin",
     )?;
@@ -221,7 +230,67 @@ pub fn clone_package(paths: &Paths, package: &Package) -> Result<PathBuf> {
         "{} has no PKGBUILD",
         target.display()
     );
-    Ok(target)
+    Ok(())
+}
+
+pub fn cached_pending(paths: &Paths) -> Result<Vec<Package>> {
+    let entries = match fs::read_dir(&paths.clones) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).context("Reading download cache"),
+    };
+    let installed = installed()?;
+    let mut packages = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(base) = name.to_str().filter(|name| valid_name(name)) else {
+            continue;
+        };
+        let checkout = entry.path();
+        if validate_checkout(&checkout, &aur_url(base)).is_err() {
+            continue;
+        }
+        let metadata = match fs::read_to_string(checkout.join(".SRCINFO")) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => {
+                return Err(error).with_context(|| format!("Reading .SRCINFO for {base}"));
+            }
+        };
+        packages.extend(pending_recipe_packages(base, &metadata, &installed));
+    }
+    packages.sort_by(|a, b| (&a.name, &a.base).cmp(&(&b.name, &b.base)));
+    Ok(packages)
+}
+
+fn pending_recipe_packages(
+    base: &str,
+    metadata: &str,
+    installed: &HashSet<String>,
+) -> Vec<Package> {
+    let mut names: Vec<_> = metadata
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| key.trim() == "pkgname")
+        .map(|(_, name)| name.trim())
+        .filter(|name| valid_name(name))
+        .collect();
+    if names.is_empty() {
+        names.push(base);
+    }
+    names.sort_unstable();
+    names.dedup();
+    names
+        .into_iter()
+        .filter(|name| !installed.contains(*name))
+        .map(|name| Package {
+            name: name.into(),
+            base: base.into(),
+            version: String::new(),
+            description: String::new(),
+        })
+        .collect()
 }
 
 fn installed() -> Result<HashSet<String>> {
@@ -283,8 +352,24 @@ pub fn load(paths: &Paths) -> Result<Selection> {
     }
 }
 
-pub fn install(paths: &Paths, package: &Package) -> Result<()> {
-    let checkout = clone_package(paths, package)?;
+pub fn install(paths: &Paths, package: &Package, cached_only: bool) -> Result<()> {
+    let _lock = crate::updates::lock(paths)?;
+    let checkout = if cached_only {
+        package.validate()?;
+        let checkout = paths.clones.join(&package.base);
+        validate_checkout(&checkout, &aur_url(&package.base))
+            .with_context(|| format!("Cached checkout for {} is unavailable", package.base))?;
+        checkout
+    } else {
+        clone_package(paths, package)?
+    };
+    let commit = crate::updates::clean_origin_commit(&checkout)?;
+    let before = crate::updates::snapshot()?;
+    ensure!(
+        !cached_only || !before.contains_key(&package.name),
+        "{} is already installed",
+        package.name
+    );
     let status = Command::new("makepkg")
         .args(["-sri", "--needed"])
         .current_dir(checkout)
@@ -294,14 +379,20 @@ pub fn install(paths: &Paths, package: &Package) -> Result<()> {
     let installed = installed()?;
     let siblings = repo_packages(paths, package, &installed);
     // Record the selected package even if listing split-package artifacts fails.
-    merge(
+    let built: Vec<_> = siblings
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .cloned()
+        .chain(installed.contains(&package.name).then(|| package.clone()))
+        .collect();
+    merge(paths, built.iter().cloned())?;
+    crate::updates::record_install(
         paths,
-        siblings
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .cloned()
-            .chain(installed.contains(&package.name).then(|| package.clone())),
+        &built,
+        commit.as_deref(),
+        &before,
+        &crate::updates::snapshot()?,
     )?;
     ensure!(
         installed.contains(&package.name),
@@ -351,13 +442,15 @@ fn repo_packages(
             continue;
         };
         // Package filenames end in pkgver-pkgrel-arch.pkg.tar[.compression].
-        if let Some(name) = filename.rsplitn(4, '-').nth(3) {
-            if valid_name(name) && installed.contains(name) && name != package.name {
-                siblings.push(Package {
-                    name: name.into(),
-                    ..package.clone()
-                });
-            }
+        if let Some(name) = filename.rsplitn(4, '-').nth(3)
+            && valid_name(name)
+            && installed.contains(name)
+            && name != package.name
+        {
+            siblings.push(Package {
+                name: name.into(),
+                ..package.clone()
+            });
         }
     }
     Ok(siblings)
@@ -393,4 +486,40 @@ pub fn export_recipe(paths: &Paths, source: &Path, base: &str, replace: bool) ->
         replace,
     )?;
     Ok(destination)
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn cache_lists_uninstalled_split_packages_by_name() {
+        let metadata = "pkgbase = example\n\tpkgver = 1.0\n\npkgname = example-cli\n\n\
+                        pkgname = example-gui\n\npkgname = example-gui\n";
+        let installed = HashSet::from(["example-cli".to_owned()]);
+        let pending = pending_recipe_packages("example", metadata, &installed);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].name, "example-gui");
+        assert_eq!(pending[0].base, "example");
+        assert!(pending_recipe_packages("example-cli", "", &installed).is_empty());
+    }
+
+    #[test]
+    fn cached_build_requires_an_existing_checkout() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths {
+            selection: dir.path().join("package_selection.json"),
+            clones: dir.path().join("cache"),
+            backup: dir.path().join("recipes"),
+        };
+        let pending = pending_recipe_packages("example", "", &HashSet::new());
+        let error = install(&paths, &pending[0], true).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Cached checkout for example is unavailable")
+        );
+        assert!(!paths.clones.exists());
+        Ok(())
+    }
 }

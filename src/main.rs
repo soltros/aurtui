@@ -1,4 +1,5 @@
 mod packages;
+mod updates;
 
 use anyhow::{Context, Result};
 use packages::{Package, Paths};
@@ -63,6 +64,7 @@ impl Backup {
 
 enum Confirm {
     Build(Package),
+    Update(updates::Update),
     Restore,
     Replace(Backup),
 }
@@ -70,7 +72,21 @@ enum Confirm {
 enum Finished {
     Search(Vec<Package>),
     Clone(PathBuf),
+    Cached(Vec<Package>),
     Import(packages::Import),
+    Updates(Vec<updates::Update>, Vec<String>),
+}
+
+enum BuildTask {
+    Package(Package),
+    Update(updates::Update),
+}
+
+enum Pane {
+    Search,
+    Saved,
+    Cache,
+    Updates(Vec<updates::Update>),
 }
 
 struct App {
@@ -78,7 +94,7 @@ struct App {
     query: String,
     input: Option<(Input, String)>,
     results: Vec<Package>,
-    saved: bool,
+    pane: Pane,
     list: ListState,
     status: String,
     confirm: Option<Confirm>,
@@ -93,7 +109,7 @@ impl App {
             query: String::new(),
             input: Some((Input::Search, String::new())),
             results: Vec::new(),
-            saved: false,
+            pane: Pane::Search,
             list: ListState::default(),
             status: "Enter a package name or description.".into(),
             confirm: None,
@@ -102,10 +118,10 @@ impl App {
         }
     }
 
-    fn set_results(&mut self, results: Vec<Package>, saved: bool) {
+    fn set_results(&mut self, results: Vec<Package>, pane: Pane) {
         self.list = ListState::default().with_selected((!results.is_empty()).then_some(0));
         self.results = results;
-        self.saved = saved;
+        self.pane = pane;
     }
 
     fn start(
@@ -133,10 +149,18 @@ impl App {
         match result {
             Ok(Finished::Search(results)) => {
                 self.status = format!("{} result(s)", results.len());
-                self.set_results(results, false);
+                self.set_results(results, Pane::Search);
             }
             Ok(Finished::Clone(path)) => {
                 self.status = format!("Checkout ready at {}", path.display())
+            }
+            Ok(Finished::Cached(packages)) => {
+                self.status = if packages.is_empty() {
+                    "No downloaded recipes pending installation.".into()
+                } else {
+                    format!("{} cached package(s) pending installation.", packages.len())
+                };
+                self.set_results(packages, Pane::Cache);
             }
             Ok(Finished::Import(report)) => {
                 self.status = format!(
@@ -153,8 +177,22 @@ impl App {
                     self.confirm = Some(Confirm::Restore);
                 }
                 if let Ok(selection) = packages::load(&self.paths) {
-                    self.set_results(selection.packages.into_values().collect(), true);
+                    self.set_results(selection.packages.into_values().collect(), Pane::Saved);
                 }
+            }
+            Ok(Finished::Updates(updates, errors)) => {
+                self.status = format!("{} update(s) for aurtui installs.", updates.len());
+                if !errors.is_empty() {
+                    self.status.push_str(&format!(
+                        " {} check(s) failed. {}",
+                        errors.len(),
+                        errors.join(" | ")
+                    ));
+                }
+                self.set_results(
+                    updates.iter().map(updates::Update::row).collect(),
+                    Pane::Updates(updates),
+                );
             }
             Err(error) => self.status = format!("{error:#}"),
         }
@@ -192,10 +230,11 @@ impl App {
         });
         frame.render_stateful_widget(
             List::new(rows)
-                .block(Block::bordered().title(if self.saved {
-                    "Saved packages"
-                } else {
-                    "AUR results"
+                .block(Block::bordered().title(match self.pane {
+                    Pane::Search => "AUR results",
+                    Pane::Saved => "Saved packages",
+                    Pane::Cache => "Cached recipes",
+                    Pane::Updates(_) => "AUR updates",
                 }))
                 .highlight_symbol("› ")
                 .highlight_style(
@@ -216,6 +255,13 @@ impl App {
         let prompt = match &self.confirm {
             Some(Confirm::Build(package)) => {
                 format!("Build and install {} with makepkg? [y/N]", package.name)
+            }
+            Some(Confirm::Update(update)) => {
+                let package = update.row();
+                format!(
+                    "Build and install the update for {}? [y/N]\n{}",
+                    package.name, package.description
+                )
             }
             Some(Confirm::Restore) => format!(
                 "Build and install {} missing package(s)? [y/N]\n{}",
@@ -254,8 +300,12 @@ impl App {
             "Working…   Ctrl+C Quit"
         } else if self.input.is_some() {
             "Enter Submit   Esc Back   Ctrl+U Clear   Ctrl+C Quit"
+        } else if matches!(self.pane, Pane::Updates(_)) {
+            "↑↓ Select   B Apply Update   U Check Again   C Cache   S Saved   / Search   Q Quit"
+        } else if matches!(self.pane, Pane::Cache) {
+            "↑↓ Select   B Build Cached   C Refresh   S Saved   U Updates   / Search   Q Quit"
         } else {
-            "/ Search   ↑↓ Select   D Clone   B Build   S Saved\nI Import   E Export JSON   P Export PKGBUILD   L Local PKGBUILD   Q Quit"
+            "/ Search   ↑↓ Select   D Clone   B Build   C Cache   S Saved   U Updates\nI Import   E Export JSON   P Export PKGBUILD   L Local PKGBUILD   Q Quit"
         };
         frame.render_widget(
             Paragraph::new(help).style(Style::default().fg(Color::Cyan)),
@@ -273,7 +323,7 @@ impl App {
             Input::Search => {
                 self.query = value.to_owned();
                 let query = self.query.clone();
-                self.set_results(Vec::new(), false);
+                self.set_results(Vec::new(), Pane::Search);
                 self.start("Searching the AUR…", move |_| {
                     Ok(Finished::Search(packages::search(&query)?))
                 });
@@ -335,9 +385,16 @@ impl App {
             's' => {
                 let selection = packages::load(&self.paths)?;
                 self.status = format!("{} saved package(s)", selection.packages.len());
-                self.set_results(selection.packages.into_values().collect(), true);
+                self.set_results(selection.packages.into_values().collect(), Pane::Saved);
             }
-            'd' => {
+            'c' => self.start("Reading downloaded recipes…", |paths| {
+                Ok(Finished::Cached(packages::cached_pending(&paths)?))
+            }),
+            'u' => self.start("Checking AUR repositories for updates…", |paths| {
+                let (updates, errors) = updates::check(&paths)?;
+                Ok(Finished::Updates(updates, errors))
+            }),
+            'd' if matches!(self.pane, Pane::Search | Pane::Saved) => {
                 if let Some(package) = selected {
                     self.start("Cloning package base…", move |paths| {
                         Ok(Finished::Clone(packages::clone_package(&paths, &package)?))
@@ -345,13 +402,18 @@ impl App {
                 }
             }
             'b' => {
-                if let Some(package) = selected {
+                if let Pane::Updates(updates) = &self.pane {
+                    if let Some(update) = self.list.selected().and_then(|index| updates.get(index))
+                    {
+                        self.confirm = Some(Confirm::Update(update.clone()));
+                    }
+                } else if let Some(package) = selected {
                     self.confirm = Some(Confirm::Build(package));
                 }
             }
             'i' => self.input = Some((Input::Import, String::new())),
             'e' => self.input = Some((Input::ExportSelection, "package_selection.json".into())),
-            'p' => {
+            'p' if !matches!(self.pane, Pane::Updates(_)) => {
                 if let Some(package) = selected {
                     self.backup(Backup::Recipe {
                         source: self.paths.clones.join(&package.base).join("PKGBUILD"),
@@ -368,20 +430,46 @@ impl App {
     fn build(
         &mut self,
         terminal: &mut DefaultTerminal,
-        mut queue: VecDeque<Package>,
+        mut queue: VecDeque<BuildTask>,
         restore: bool,
     ) -> Result<()> {
         packages::load(&self.paths)?;
         ratatui::restore();
         let mut outcomes = Vec::new();
-        while let Some(package) = queue.pop_front() {
-            if restore && packages::is_installed(&package).unwrap_or(false) {
-                continue;
-            }
-            println!("\nBuilding {}", package.name);
-            let result = match packages::install(&self.paths, &package) {
-                Ok(()) => format!("Installed {}", package.name),
-                Err(error) => format!("{}: {error:#}", package.name),
+        while let Some(task) = queue.pop_front() {
+            let (name, result) = match task {
+                BuildTask::Package(package) => {
+                    if restore && packages::is_installed(&package).unwrap_or(false) {
+                        continue;
+                    }
+                    println!("\nBuilding {}", package.name);
+                    let result = packages::install(
+                        &self.paths,
+                        &package,
+                        matches!(self.pane, Pane::Cache) && !restore,
+                    );
+                    (package.name, result)
+                }
+                BuildTask::Update(update) => {
+                    let name = update.row().name;
+                    println!("\nBuilding the update for {name}");
+                    let result = updates::install(&self.paths, &update);
+                    if result.is_ok()
+                        && let Pane::Updates(remaining) = &mut self.pane
+                    {
+                        remaining.retain(|update| update.row().name != name);
+                        let remaining = std::mem::take(remaining);
+                        self.set_results(
+                            remaining.iter().map(updates::Update::row).collect(),
+                            Pane::Updates(remaining),
+                        );
+                    }
+                    (name, result)
+                }
+            };
+            let result = match result {
+                Ok(()) => format!("Installed {name}"),
+                Err(error) => format!("{name}: {error:#}"),
             };
             println!("{result}");
             outcomes.push(result);
@@ -394,9 +482,16 @@ impl App {
         } else {
             outcomes.join(" | ")
         };
-        if self.saved {
+        if matches!(self.pane, Pane::Saved) {
             let selection = packages::load(&self.paths)?;
-            self.set_results(selection.packages.into_values().collect(), true);
+            self.set_results(selection.packages.into_values().collect(), Pane::Saved);
+        } else if matches!(self.pane, Pane::Cache) {
+            let previous = self.list.selected().unwrap_or_default();
+            let pending = packages::cached_pending(&self.paths)?;
+            self.set_results(pending, Pane::Cache);
+            if !self.results.is_empty() {
+                self.list.select(Some(previous.min(self.results.len() - 1)));
+            }
         }
         Ok(())
     }
@@ -423,9 +518,17 @@ impl App {
             let result = if let Some(confirm) = self.confirm.take() {
                 match key.code {
                     KeyCode::Char('y' | 'Y') => match confirm {
-                        Confirm::Build(package) => self.build(terminal, [package].into(), false),
+                        Confirm::Build(package) => {
+                            self.build(terminal, [BuildTask::Package(package)].into(), false)
+                        }
+                        Confirm::Update(update) => {
+                            self.build(terminal, [BuildTask::Update(update)].into(), false)
+                        }
                         Confirm::Restore => {
-                            let queue = std::mem::take(&mut self.missing).into();
+                            let queue = std::mem::take(&mut self.missing)
+                                .into_iter()
+                                .map(BuildTask::Package)
+                                .collect();
                             self.build(terminal, queue, true)
                         }
                         Confirm::Replace(backup) => self.save(backup, true),

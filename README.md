@@ -27,6 +27,26 @@ Press **B** to build the highlighted package after confirmation. aurtui runs
 `makepkg -sri --needed` in the checkout. Install AUR-only dependencies separately.
 Press **/** to search again or **Q** to quit.
 
+## Resume from the download cache
+
+Press **C** from the results view to list downloaded packages that are still
+missing from pacman's local database. If the search field has focus, press
+**Esc** first. Highlight a package and press **B** to confirm a build from its
+existing checkout. After the build, the list refreshes so you can continue
+with the remaining downloads.
+
+## Update packages installed by aurtui
+
+Press **U** to check the original AUR Git repositories for new commits.
+Highlight an update and press **B** to confirm the build and installation.
+For split packages, the update installs the highlighted package only.
+
+Eligibility comes from successful installs of clean AUR checkouts recorded by
+this version of aurtui. The record is local to the machine. Existing selection
+files and imports carry no install history. Packages removed or replaced
+outside aurtui are excluded, and the update workflow leaves your recipe repo
+and existing checkouts alone.
+
 ## Restore a selection
 
 aurtui records packages in `~/.config/aurtui/package_selection.json`.
