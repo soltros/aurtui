@@ -47,7 +47,7 @@ impl Update {
 type Receipts = BTreeMap<String, Receipt>;
 
 fn valid_commit(commit: &str) -> bool {
-    commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+    matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn read(paths: &Paths) -> Result<Receipts> {
