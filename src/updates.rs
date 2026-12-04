@@ -230,15 +230,19 @@ fn remote_head(base: &str) -> Result<String> {
         "Checking AUR repository",
     )?;
     let text = std::str::from_utf8(&output.stdout)?;
-    let (commit, reference) = text
-        .trim_end()
-        .split_once('\t')
-        .context("Missing remote HEAD")?;
-    ensure!(
-        valid_commit(commit) && reference == "HEAD",
-        "Invalid remote HEAD"
-    );
-    Ok(commit.into())
+    for line in text.lines() {
+        let Some((commit, reference)) = line.split_once('\t') else {
+            continue;
+        };
+        if reference == "HEAD" {
+            ensure!(
+                valid_commit(commit),
+                "Invalid remote HEAD commit ID {commit:?} (expected 40 or 64 hexadecimal characters)"
+            );
+            return Ok(commit.into());
+        }
+    }
+    anyhow::bail!("Missing remote HEAD in response {text:?}");
 }
 
 fn find_updates(
